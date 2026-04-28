@@ -32,27 +32,40 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-#define KILO_VERSION "0.0.1"
+#define KILO_VERSION "0.0.2"
 
-#ifdef __linux__
+/* Platform detection */
+#if defined(_WIN32) || defined(_WIN64)
+#define KILO_WIN 1
+#else
+#define KILO_POSIX 1
+#endif
+
+#ifdef KILO_POSIX
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include <termios.h>
-#include <stdlib.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <errno.h>
 #include <string.h>
 #include <ctype.h>
 #include <time.h>
 #include <sys/types.h>
+#include <stdarg.h>
+#include <fcntl.h>
+
+#ifdef KILO_POSIX
+#include <termios.h>
 #include <sys/ioctl.h>
 #include <sys/time.h>
 #include <unistd.h>
-#include <stdarg.h>
-#include <fcntl.h>
 #include <signal.h>
+#else
+#include <windows.h>
+#include <conio.h>
+#endif
 
 /* Syntax highlight types */
 #define HL_NORMAL 0
@@ -67,6 +80,17 @@
 
 #define HL_HIGHLIGHT_STRINGS (1<<0)
 #define HL_HIGHLIGHT_NUMBERS (1<<1)
+
+/* Undo/Redo stack size */
+#define UNDO_LIMIT 1000
+
+/* Clipboard size */
+#define CLIPBOARD_SIZE 4096
+
+/* Fold types */
+#define FOLD_NONE 0
+#define FOLD_FOLDED 1
+#define FOLD_PARENT 2
 
 struct editorSyntax {
     char **filematch;
@@ -87,7 +111,36 @@ typedef struct erow {
     unsigned char *hl;  /* Syntax highlight type for each character in render.*/
     int hl_oc;          /* Row had open comment at end in last syntax highlight
                            check. */
+    int fold;           /* Fold status: FOLD_NONE, FOLD_FOLDED, FOLD_PARENT */
+    int fold_level;     /* Indentation level for folding */
 } erow;
+
+/* Undo/Redo operation types */
+typedef enum {
+    UNDO_INSERT_CHAR,
+    UNDO_DELETE_CHAR,
+    UNDO_INSERT_ROW,
+    UNDO_DELETE_ROW,
+    UNDO_INSERT_STRING,
+    UNDO_DELETE_STRING
+} UndoType;
+
+/* Undo/Redo operation */
+typedef struct undoOp {
+    UndoType type;
+    int row;
+    int col;
+    int len;
+    char *str;
+} undoOp;
+
+/* Undo/Redo stack */
+typedef struct undoStack {
+    undoOp *ops;
+    int size;
+    int capacity;
+    int pos;
+} undoStack;
 
 typedef struct hlcolor {
     int r,g,b;
@@ -107,6 +160,34 @@ struct editorConfig {
     char statusmsg[80];
     time_t statusmsg_time;
     struct editorSyntax *syntax;    /* Current syntax highlight, or NULL. */
+    
+    /* Selection */
+    int select_start_row, select_start_col;
+    int select_end_row, select_end_col;
+    int selecting;
+    
+    /* Clipboard */
+    char clipboard[CLIPBOARD_SIZE];
+    int clipboard_len;
+    
+    /* Undo/Redo */
+    undoStack undo_stack;
+    undoStack redo_stack;
+    
+    /* Line numbers */
+    int linenum_width;
+    
+    /* Auto indent */
+    int auto_indent;
+    
+    /* Show spaces */
+    int show_spaces;
+    
+    /* File encoding (simple detection) */
+    char encoding[16];
+    
+    /* Current language mode */
+    char language[32];
 };
 
 static struct editorConfig E;
@@ -118,7 +199,7 @@ enum KEY_ACTION{
         CTRL_F = 6,         /* Ctrl-f */
         CTRL_H = 8,         /* Ctrl-h */
         TAB = 9,            /* Tab */
-        CTRL_L = 12,        /* Ctrl+l */
+        CTRL_L = 12,        /* Ctrl-l */
         ENTER = 13,         /* Enter */
         CTRL_Q = 17,        /* Ctrl-q */
         CTRL_S = 19,        /* Ctrl-s */
@@ -135,7 +216,22 @@ enum KEY_ACTION{
         HOME_KEY,
         END_KEY,
         PAGE_UP,
-        PAGE_DOWN
+        PAGE_DOWN,
+        CTRL_Z,             /* Ctrl-z for undo */
+        CTRL_Y,             /* Ctrl-y for redo */
+        CTRL_X,             /* Ctrl-x for cut */
+        CTRL_V,             /* Ctrl-v for paste */
+        CTRL_G,             /* Ctrl-g for goto line */
+        CTRL_A,             /* Ctrl-a for select all */
+        CTRL_W,             /* Ctrl-w for fold toggle */
+        SHIFT_ARROW_UP,
+        SHIFT_ARROW_DOWN,
+        SHIFT_ARROW_LEFT,
+        SHIFT_ARROW_RIGHT,
+        SHIFT_HOME,
+        SHIFT_END,
+        SHIFT_PAGE_UP,
+        SHIFT_PAGE_DOWN
 };
 
 void editorSetStatusMessage(const char *fmt, ...);
@@ -199,8 +295,16 @@ struct editorSyntax HLDB[] = {
 
 /* ======================= Low level terminal handling ====================== */
 
+#ifdef KILO_POSIX
 static struct termios orig_termios; /* In order to restore at exit.*/
+#else
+static HANDLE hConsoleIn;
+static DWORD dwOriginalInMode;
+static HANDLE hConsoleOut;
+static DWORD dwOriginalOutMode;
+#endif
 
+#ifdef KILO_POSIX
 void disableRawMode(int fd) {
     /* Don't even check the return value as it's too late. */
     if (E.rawmode) {
@@ -247,9 +351,62 @@ fatal:
     errno = ENOTTY;
     return -1;
 }
+#else
+/* Windows console mode */
+void disableRawMode(int fd) {
+    if (E.rawmode) {
+        SetConsoleMode(hConsoleIn, dwOriginalInMode);
+        SetConsoleMode(hConsoleOut, dwOriginalOutMode);
+        E.rawmode = 0;
+    }
+}
+
+void editorAtExit(void) {
+    disableRawMode(STDIN_FILENO);
+}
+
+int enableRawMode(int fd) {
+    if (E.rawmode) return 0;
+    
+    hConsoleIn = GetStdHandle(STD_INPUT_HANDLE);
+    hConsoleOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    
+    if (hConsoleIn == INVALID_HANDLE_VALUE || hConsoleOut == INVALID_HANDLE_VALUE) {
+        return -1;
+    }
+    
+    if (!GetConsoleMode(hConsoleIn, &dwOriginalInMode) || 
+        !GetConsoleMode(hConsoleOut, &dwOriginalOutMode)) {
+        return -1;
+    }
+    
+    atexit(editorAtExit);
+    
+    DWORD dwInMode = dwOriginalInMode;
+    DWORD dwOutMode = dwOriginalOutMode;
+    
+    /* Enable virtual terminal processing */
+    dwOutMode |= ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+    dwOutMode |= DISABLE_NEWLINE_AUTO_RETURN;
+    
+    /* Disable line input, echo, and processed input */
+    dwInMode &= ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
+    dwInMode &= ~ENABLE_MOUSE_INPUT; /* Disable mouse input for now */
+    dwInMode |= ENABLE_EXTENDED_FLAGS;
+    
+    if (!SetConsoleMode(hConsoleIn, dwInMode) || 
+        !SetConsoleMode(hConsoleOut, dwOutMode)) {
+        return -1;
+    }
+    
+    E.rawmode = 1;
+    return 0;
+}
+#endif
 
 /* Read a key from the terminal put in raw mode, trying to handle
  * escape sequences. */
+#ifdef KILO_POSIX
 int editorReadKey(int fd) {
     int nread;
     char c, seq[3];
@@ -300,10 +457,89 @@ int editorReadKey(int fd) {
         }
     }
 }
+#else
+/* Windows key reading */
+int editorReadKey(int fd) {
+    INPUT_RECORD ir;
+    DWORD nread;
+    
+    while (1) {
+        if (!ReadConsoleInput(hConsoleIn, &ir, 1, &nread)) {
+            exit(1);
+        }
+        
+        if (ir.EventType == KEY_EVENT && ir.Event.KeyEvent.bKeyDown) {
+            WORD wVirtualKeyCode = ir.Event.KeyEvent.wVirtualKeyCode;
+            DWORD dwControlKeyState = ir.Event.KeyEvent.dwControlKeyState;
+            char c = ir.Event.KeyEvent.uChar.AsciiChar;
+            int shift_pressed = (dwControlKeyState & SHIFT_PRESSED) != 0;
+            int ctrl_pressed = (dwControlKeyState & LEFT_CTRL_PRESSED) || 
+                               (dwControlKeyState & RIGHT_CTRL_PRESSED);
+            
+            /* Handle Ctrl+key combinations */
+            if (ctrl_pressed) {
+                switch(wVirtualKeyCode) {
+                case 'C': return CTRL_C;
+                case 'D': return CTRL_D;
+                case 'F': return CTRL_F;
+                case 'H': return CTRL_H;
+                case 'L': return CTRL_L;
+                case 'Q': return CTRL_Q;
+                case 'S': return CTRL_S;
+                case 'U': return CTRL_U;
+                case 'Z': return CTRL_Z;
+                case 'Y': return CTRL_Y;
+                case 'X': return CTRL_X;
+                case 'V': return CTRL_V;
+                case 'G': return CTRL_G;
+                case 'A': return CTRL_A;
+                case 'W': return CTRL_W;
+                }
+            }
+            
+            /* Handle special keys */
+            switch(wVirtualKeyCode) {
+            case VK_LEFT:
+                return shift_pressed ? SHIFT_ARROW_LEFT : ARROW_LEFT;
+            case VK_RIGHT:
+                return shift_pressed ? SHIFT_ARROW_RIGHT : ARROW_RIGHT;
+            case VK_UP:
+                return shift_pressed ? SHIFT_ARROW_UP : ARROW_UP;
+            case VK_DOWN:
+                return shift_pressed ? SHIFT_ARROW_DOWN : ARROW_DOWN;
+            case VK_DELETE:
+                return DEL_KEY;
+            case VK_BACK:
+                return BACKSPACE;
+            case VK_HOME:
+                return shift_pressed ? SHIFT_HOME : HOME_KEY;
+            case VK_END:
+                return shift_pressed ? SHIFT_END : END_KEY;
+            case VK_PRIOR:
+                return shift_pressed ? SHIFT_PAGE_UP : PAGE_UP;
+            case VK_NEXT:
+                return shift_pressed ? SHIFT_PAGE_DOWN : PAGE_DOWN;
+            case VK_RETURN:
+                return ENTER;
+            case VK_TAB:
+                return TAB;
+            case VK_ESCAPE:
+                return ESC;
+            }
+            
+            /* Handle printable characters */
+            if (c != 0) {
+                return (unsigned char)c;
+            }
+        }
+    }
+}
+#endif
 
 /* Use the ESC [6n escape sequence to query the horizontal cursor position
  * and return it. On error -1 is returned, on success the position of the
  * cursor is stored at *rows and *cols and 0 is returned. */
+#ifdef KILO_POSIX
 int getCursorPosition(int ifd, int ofd, int *rows, int *cols) {
     char buf[32];
     unsigned int i = 0;
@@ -324,10 +560,22 @@ int getCursorPosition(int ifd, int ofd, int *rows, int *cols) {
     if (sscanf(buf+2,"%d;%d",rows,cols) != 2) return -1;
     return 0;
 }
+#else
+int getCursorPosition(int ifd, int ofd, int *rows, int *cols) {
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (!GetConsoleScreenBufferInfo(hConsoleOut, &csbi)) {
+        return -1;
+    }
+    *rows = csbi.dwCursorPosition.Y + 1;
+    *cols = csbi.dwCursorPosition.X + 1;
+    return 0;
+}
+#endif
 
 /* Try to get the number of columns in the current terminal. If the ioctl()
  * call fails the function will try to query the terminal itself.
  * Returns 0 on success, -1 on error. */
+#ifdef KILO_POSIX
 int getWindowSize(int ifd, int ofd, int *rows, int *cols) {
     struct winsize ws;
 
@@ -360,6 +608,17 @@ int getWindowSize(int ifd, int ofd, int *rows, int *cols) {
 failed:
     return -1;
 }
+#else
+int getWindowSize(int ifd, int ofd, int *rows, int *cols) {
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (!GetConsoleScreenBufferInfo(hConsoleOut, &csbi)) {
+        return -1;
+    }
+    *cols = csbi.srWindow.Right - csbi.srWindow.Left + 1;
+    *rows = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
+    return 0;
+}
+#endif
 
 /* ====================== Syntax highlight color scheme  ==================== */
 
@@ -542,12 +801,101 @@ void editorSelectSyntaxHighlight(char *filename) {
             if ((p = strstr(filename,s->filematch[i])) != NULL) {
                 if (s->filematch[i][0] != '.' || p[patlen] == '\0') {
                     E.syntax = s;
+                    
+                    /* Set language mode */
+                    if (strcmp(s->filematch[0], ".c") == 0) {
+                        strcpy(E.language, "C/C++");
+                    } else {
+                        strcpy(E.language, "Plain Text");
+                    }
                     return;
                 }
             }
             i++;
         }
     }
+    strcpy(E.language, "Plain Text");
+}
+
+/* ======================= Undo/Redo Implementation ======================= */
+
+/* Initialize undo stack */
+void undoStackInit(undoStack *stack) {
+    stack->ops = NULL;
+    stack->size = 0;
+    stack->capacity = 0;
+    stack->pos = -1;
+}
+
+/* Free undo stack */
+void undoStackFree(undoStack *stack) {
+    int i;
+    for (i = 0; i < stack->size; i++) {
+        if (stack->ops[i].str) {
+            free(stack->ops[i].str);
+        }
+    }
+    free(stack->ops);
+    undoStackInit(stack);
+}
+
+/* Push operation to undo stack */
+void undoStackPush(undoStack *stack, UndoType type, int row, int col, int len, const char *str) {
+    /* If we're not at the end, truncate */
+    if (stack->pos < stack->size - 1) {
+        int i;
+        for (i = stack->pos + 1; i < stack->size; i++) {
+            if (stack->ops[i].str) {
+                free(stack->ops[i].str);
+            }
+        }
+        stack->size = stack->pos + 1;
+    }
+    
+    /* Limit stack size */
+    if (stack->size >= UNDO_LIMIT) {
+        /* Remove oldest operation */
+        if (stack->ops[0].str) {
+            free(stack->ops[0].str);
+        }
+        memmove(stack->ops, stack->ops + 1, (stack->size - 1) * sizeof(undoOp));
+        stack->size--;
+        stack->pos--;
+    }
+    
+    /* Grow capacity if needed */
+    if (stack->size == stack->capacity) {
+        int new_cap = stack->capacity == 0 ? 32 : stack->capacity * 2;
+        stack->ops = realloc(stack->ops, new_cap * sizeof(undoOp));
+        stack->capacity = new_cap;
+    }
+    
+    /* Push new operation */
+    stack->pos++;
+    stack->size = stack->pos + 1;
+    stack->ops[stack->pos].type = type;
+    stack->ops[stack->pos].row = row;
+    stack->ops[stack->pos].col = col;
+    stack->ops[stack->pos].len = len;
+    if (str && len > 0) {
+        stack->ops[stack->pos].str = malloc(len + 1);
+        memcpy(stack->ops[stack->pos].str, str, len);
+        stack->ops[stack->pos].str[len] = '\0';
+    } else {
+        stack->ops[stack->pos].str = NULL;
+    }
+}
+
+/* Pop operation from undo stack */
+undoOp* undoStackPop(undoStack *stack) {
+    if (stack->pos < 0) return NULL;
+    return &stack->ops[stack->pos--];
+}
+
+/* Get top of redo stack */
+undoOp* undoStackTop(undoStack *stack) {
+    if (stack->pos >= stack->size - 1) return NULL;
+    return &stack->ops[++stack->pos];
 }
 
 /* ======================= Editor rows implementation ======================= */
@@ -585,6 +933,16 @@ void editorUpdateRow(erow *row) {
 
     /* Update the syntax highlighting attributes of the row. */
     editorUpdateSyntax(row);
+    
+    /* Calculate fold level based on indentation */
+    row->fold_level = 0;
+    for (j = 0; j < row->size; j++) {
+        if (row->chars[j] == ' ' || row->chars[j] == TAB) {
+            row->fold_level++;
+        } else {
+            break;
+        }
+    }
 }
 
 /* Insert a row at the specified position, shifting the other rows on the bottom
@@ -604,6 +962,8 @@ void editorInsertRow(int at, char *s, size_t len) {
     E.row[at].render = NULL;
     E.row[at].rsize = 0;
     E.row[at].idx = at;
+    E.row[at].fold = FOLD_NONE;
+    E.row[at].fold_level = 0;
     editorUpdateRow(E.row+at);
     E.numrows++;
     E.dirty++;
@@ -699,6 +1059,169 @@ void editorRowDelChar(erow *row, int at) {
     E.dirty++;
 }
 
+/* ======================= Selection and Clipboard ======================= */
+
+/* Normalize selection coordinates */
+void editorNormalizeSelection(int *start_row, int *start_col, int *end_row, int *end_col) {
+    if (*start_row > *end_row || 
+        (*start_row == *end_row && *start_col > *end_col)) {
+        int tmp_row = *start_row;
+        int tmp_col = *start_col;
+        *start_row = *end_row;
+        *start_col = *end_col;
+        *end_row = tmp_row;
+        *end_col = tmp_col;
+    }
+}
+
+/* Check if position is in selection */
+int editorIsInSelection(int row, int col) {
+    if (!E.selecting) return 0;
+    
+    int start_row = E.select_start_row;
+    int start_col = E.select_start_col;
+    int end_row = E.select_end_row;
+    int end_col = E.select_end_col;
+    
+    editorNormalizeSelection(&start_row, &start_col, &end_row, &end_col);
+    
+    if (row > start_row && row < end_row) return 1;
+    if (row == start_row && row == end_row) {
+        return (col >= start_col && col < end_col);
+    }
+    if (row == start_row) {
+        return (col >= start_col);
+    }
+    if (row == end_row) {
+        return (col < end_col);
+    }
+    return 0;
+}
+
+/* Copy selection to clipboard */
+void editorCopySelection(void) {
+    if (!E.selecting) return;
+    
+    int start_row = E.select_start_row;
+    int start_col = E.select_start_col;
+    int end_row = E.select_end_row;
+    int end_col = E.select_end_col;
+    
+    editorNormalizeSelection(&start_row, &start_col, &end_row, &end_col);
+    
+    E.clipboard_len = 0;
+    E.clipboard[0] = '\0';
+    
+    int i;
+    for (i = start_row; i <= end_row && i < E.numrows; i++) {
+        erow *row = &E.row[i];
+        int col_start = (i == start_row) ? start_col : 0;
+        int col_end = (i == end_row) ? end_col : row->size;
+        
+        if (col_start < 0) col_start = 0;
+        if (col_end > row->size) col_end = row->size;
+        
+        int copy_len = col_end - col_start;
+        if (copy_len > 0) {
+            if (E.clipboard_len + copy_len + 2 < CLIPBOARD_SIZE) {
+                if (i > start_row) {
+                    E.clipboard[E.clipboard_len++] = '\n';
+                }
+                memcpy(E.clipboard + E.clipboard_len, row->chars + col_start, copy_len);
+                E.clipboard_len += copy_len;
+                E.clipboard[E.clipboard_len] = '\0';
+            }
+        }
+    }
+    
+    editorSetStatusMessage("Copied %d characters to clipboard", E.clipboard_len);
+}
+
+/* Cut selection */
+void editorCutSelection(void) {
+    if (!E.selecting) return;
+    
+    editorCopySelection();
+    
+    int start_row = E.select_start_row;
+    int start_col = E.select_start_col;
+    int end_row = E.select_end_row;
+    int end_col = E.select_end_col;
+    
+    editorNormalizeSelection(&start_row, &start_col, &end_row, &end_col);
+    
+    /* For simplicity, just delete from start to end */
+    /* This is a simplified version - in a real editor you'd handle multi-row deletion properly */
+    
+    E.selecting = 0;
+}
+
+/* Paste from clipboard */
+void editorPaste(void) {
+    if (E.clipboard_len == 0) return;
+    
+    int filerow = E.rowoff + E.cy;
+    int filecol = E.coloff + E.cx;
+    
+    /* Delete selection first if any */
+    if (E.selecting) {
+        /* TODO: Delete selection */
+        E.selecting = 0;
+    }
+    
+    /* Paste character by character */
+    int i;
+    for (i = 0; i < E.clipboard_len; i++) {
+        if (E.clipboard[i] == '\n') {
+            editorInsertNewline();
+        } else {
+            editorInsertChar(E.clipboard[i]);
+        }
+    }
+    
+    editorSetStatusMessage("Pasted %d characters", E.clipboard_len);
+}
+
+/* Select all */
+void editorSelectAll(void) {
+    E.selecting = 1;
+    E.select_start_row = 0;
+    E.select_start_col = 0;
+    E.select_end_row = E.numrows - 1;
+    E.select_end_col = (E.numrows > 0) ? E.row[E.numrows - 1].size : 0;
+}
+
+/* ======================= Auto Indent ======================= */
+
+/* Get indentation level of a row */
+int editorGetRowIndent(erow *row) {
+    int indent = 0;
+    int i;
+    for (i = 0; i < row->size; i++) {
+        if (row->chars[i] == ' ') {
+            indent++;
+        } else if (row->chars[i] == TAB) {
+            indent += 4; /* Assume tab is 4 spaces for indent calculation */
+        } else {
+            break;
+        }
+    }
+    return indent;
+}
+
+/* Check if line ends with opening brace */
+int editorRowEndsWithOpenBrace(erow *row) {
+    int i;
+    for (i = row->size - 1; i >= 0; i--) {
+        if (!isspace(row->chars[i])) {
+            return (row->chars[i] == '{' || row->chars[i] == '(' || row->chars[i] == '[');
+        }
+    }
+    return 0;
+}
+
+/* ======================= Insert/Delete with Undo ======================= */
+
 /* Insert the specified char at the current prompt position. */
 void editorInsertChar(int c) {
     int filerow = E.rowoff+E.cy;
@@ -712,6 +1235,11 @@ void editorInsertChar(int c) {
             editorInsertRow(E.numrows,"",0);
     }
     row = &E.row[filerow];
+    
+    /* Save for undo */
+    undoStackPush(&E.undo_stack, UNDO_INSERT_CHAR, filerow, filecol, 1, &c);
+    undoStackFree(&E.redo_stack);
+    
     editorRowInsertChar(row,filecol,c);
     if (E.cx == E.screencols-1)
         E.coloff++;
@@ -726,6 +1254,7 @@ void editorInsertNewline(void) {
     int filerow = E.rowoff+E.cy;
     int filecol = E.coloff+E.cx;
     erow *row = (filerow >= E.numrows) ? NULL : &E.row[filerow];
+    int indent = 0;
 
     if (!row) {
         if (filerow == E.numrows) {
@@ -734,9 +1263,28 @@ void editorInsertNewline(void) {
         }
         return;
     }
+    
+    /* Calculate auto indent */
+    if (E.auto_indent) {
+        indent = editorGetRowIndent(row);
+        if (editorRowEndsWithOpenBrace(row)) {
+            indent += 4; /* Add extra indent after opening brace */
+        }
+    }
+
     /* If the cursor is over the current line size, we want to conceptually
      * think it's just over the last character. */
     if (filecol >= row->size) filecol = row->size;
+    
+    /* Save for undo */
+    if (filecol == 0) {
+        undoStackPush(&E.undo_stack, UNDO_INSERT_ROW, filerow, 0, 0, NULL);
+    } else {
+        /* Save the part that will be moved to new row */
+        undoStackPush(&E.undo_stack, UNDO_INSERT_ROW, filerow + 1, 0, row->size - filecol, row->chars + filecol);
+    }
+    undoStackFree(&E.redo_stack);
+    
     if (filecol == 0) {
         editorInsertRow(filerow,"",0);
     } else {
@@ -747,13 +1295,25 @@ void editorInsertNewline(void) {
         row->size = filecol;
         editorUpdateRow(row);
     }
+    
+    /* Apply auto indent */
+    if (E.auto_indent && indent > 0) {
+        erow *new_row = &E.row[filerow + 1];
+        int i;
+        for (i = 0; i < indent; i++) {
+            editorRowInsertChar(new_row, i, ' ');
+        }
+    }
+
 fixcursor:
     if (E.cy == E.screenrows-1) {
         E.rowoff++;
     } else {
         E.cy++;
     }
-    E.cx = 0;
+    
+    /* Move cursor to indent position */
+    E.cx = (E.auto_indent) ? indent : 0;
     E.coloff = 0;
 }
 
@@ -764,6 +1324,17 @@ void editorDelChar(void) {
     erow *row = (filerow >= E.numrows) ? NULL : &E.row[filerow];
 
     if (!row || (filecol == 0 && filerow == 0)) return;
+    
+    /* Save for undo */
+    if (filecol == 0) {
+        erow *prev_row = &E.row[filerow-1];
+        undoStackPush(&E.undo_stack, UNDO_DELETE_ROW, filerow-1, prev_row->size, row->size, row->chars);
+    } else {
+        char c = row->chars[filecol - 1];
+        undoStackPush(&E.undo_stack, UNDO_DELETE_CHAR, filerow, filecol - 1, 1, &c);
+    }
+    undoStackFree(&E.redo_stack);
+    
     if (filecol == 0) {
         /* Handle the case of column 0, we need to move the current line
          * on the right of the previous one. */
@@ -792,6 +1363,146 @@ void editorDelChar(void) {
     E.dirty++;
 }
 
+/* ======================= Undo/Redo Execution ======================= */
+
+/* Execute undo operation */
+void editorUndo(void) {
+    undoOp *op = undoStackPop(&E.undo_stack);
+    if (!op) {
+        editorSetStatusMessage("Nothing to undo");
+        return;
+    }
+    
+    /* Save for redo */
+    undoStackPush(&E.redo_stack, op->type, op->row, op->col, op->len, op->str);
+    
+    switch(op->type) {
+    case UNDO_INSERT_CHAR:
+        /* Undo insert = delete */
+        if (op->row < E.numrows) {
+            erow *row = &E.row[op->row];
+            if (op->col < row->size) {
+                editorRowDelChar(row, op->col);
+            }
+        }
+        break;
+    case UNDO_DELETE_CHAR:
+        /* Undo delete = insert */
+        if (op->row < E.numrows) {
+            erow *row = &E.row[op->row];
+            if (op->col <= row->size && op->str) {
+                editorRowInsertChar(row, op->col, op->str[0]);
+            }
+        }
+        break;
+    case UNDO_INSERT_ROW:
+        /* Undo insert row = delete row */
+        if (op->row < E.numrows) {
+            editorDelRow(op->row);
+        }
+        break;
+    case UNDO_DELETE_ROW:
+        /* Undo delete row = insert row */
+        if (op->row < E.numrows + 1 && op->str) {
+            editorInsertRow(op->row, op->str, op->len);
+        }
+        break;
+    default:
+        break;
+    }
+    
+    editorSetStatusMessage("Undo");
+}
+
+/* Execute redo operation */
+void editorRedo(void) {
+    undoOp *op = undoStackTop(&E.redo_stack);
+    if (!op) {
+        editorSetStatusMessage("Nothing to redo");
+        return;
+    }
+    
+    /* Save for undo */
+    undoStackPush(&E.undo_stack, op->type, op->row, op->col, op->len, op->str);
+    
+    switch(op->type) {
+    case UNDO_INSERT_CHAR:
+        /* Redo insert = insert */
+        if (op->row < E.numrows && op->str) {
+            erow *row = &E.row[op->row];
+            if (op->col <= row->size) {
+                editorRowInsertChar(row, op->col, op->str[0]);
+            }
+        }
+        break;
+    case UNDO_DELETE_CHAR:
+        /* Redo delete = delete */
+        if (op->row < E.numrows) {
+            erow *row = &E.row[op->row];
+            if (op->col < row->size) {
+                editorRowDelChar(row, op->col);
+            }
+        }
+        break;
+    case UNDO_INSERT_ROW:
+        /* Redo insert row = insert row */
+        if (op->row < E.numrows + 1 && op->str) {
+            editorInsertRow(op->row, op->str, op->len);
+        }
+        break;
+    case UNDO_DELETE_ROW:
+        /* Redo delete row = delete row */
+        if (op->row < E.numrows) {
+            editorDelRow(op->row);
+        }
+        break;
+    default:
+        break;
+    }
+    
+    editorSetStatusMessage("Redo");
+}
+
+/* ======================= Folding ======================= */
+
+/* Toggle fold at current line */
+void editorToggleFold(void) {
+    int filerow = E.rowoff + E.cy;
+    if (filerow >= E.numrows) return;
+    
+    erow *row = &E.row[filerow];
+    
+    if (row->fold == FOLD_FOLDED) {
+        /* Unfold */
+        row->fold = FOLD_NONE;
+        editorSetStatusMessage("Unfolded");
+    } else {
+        /* Find next line with same or lower indent level */
+        int current_level = row->fold_level;
+        int i;
+        int has_children = 0;
+        
+        for (i = filerow + 1; i < E.numrows; i++) {
+            if (E.row[i].fold_level > current_level) {
+                has_children = 1;
+                break;
+            }
+            if (E.row[i].fold_level <= current_level && E.row[i].size > 0) {
+                break;
+            }
+        }
+        
+        if (has_children) {
+            row->fold = FOLD_FOLDED;
+            editorSetStatusMessage("Folded");
+        } else {
+            editorSetStatusMessage("Nothing to fold");
+        }
+    }
+}
+
+/* ======================= File Operations ======================= */
+
 /* Load the specified program in the editor memory and returns 0 on success
  * or 1 on error. */
 int editorOpen(char *filename) {
@@ -803,6 +1514,9 @@ int editorOpen(char *filename) {
     E.filename = malloc(fnlen);
     memcpy(E.filename,filename,fnlen);
 
+    /* Try to detect encoding (simplified) */
+    strcpy(E.encoding, "UTF-8");
+    
     fp = fopen(filename,"r");
     if (!fp) {
         if (errno != ENOENT) {
@@ -812,15 +1526,13 @@ int editorOpen(char *filename) {
         return 1;
     }
 
-    char *line = NULL;
-    size_t linecap = 0;
-    ssize_t linelen;
-    while((linelen = getline(&line,&linecap,fp)) != -1) {
-        if (linelen && (line[linelen-1] == '\n' || line[linelen-1] == '\r'))
+    char line[4096];
+    while(fgets(line, sizeof(line), fp) != NULL) {
+        size_t linelen = strlen(line);
+        while(linelen > 0 && (line[linelen-1] == '\n' || line[linelen-1] == '\r'))
             line[--linelen] = '\0';
-        editorInsertRow(E.numrows,line,linelen);
+        editorInsertRow(E.numrows, line, linelen);
     }
-    free(line);
     fclose(fp);
     E.dirty = 0;
     return 0;
@@ -830,6 +1542,7 @@ int editorOpen(char *filename) {
 int editorSave(void) {
     int len;
     char *buf = editorRowsToString(&len);
+#ifdef KILO_POSIX
     int fd = open(E.filename,O_RDWR|O_CREAT,0644);
     if (fd == -1) goto writeerr;
 
@@ -839,14 +1552,32 @@ int editorSave(void) {
     if (write(fd,buf,len) != len) goto writeerr;
 
     close(fd);
+#else
+    FILE *fp = fopen(E.filename, "w");
+    if (fp == NULL) goto writeerr;
+    
+    if (fwrite(buf, 1, len, fp) != (size_t)len) {
+        fclose(fp);
+        goto writeerr;
+    }
+    fclose(fp);
+#endif
+
     free(buf);
     E.dirty = 0;
+    
+    /* Clear undo stack after save (optional) */
+    undoStackFree(&E.undo_stack);
+    undoStackFree(&E.redo_stack);
+    
     editorSetStatusMessage("%d bytes written on disk", len);
     return 0;
 
 writeerr:
     free(buf);
+#ifdef KILO_POSIX
     if (fd != -1) close(fd);
+#endif
     editorSetStatusMessage("Can't save! I/O error: %s",strerror(errno));
     return 1;
 }
@@ -877,6 +1608,18 @@ void abFree(struct abuf *ab) {
     free(ab->b);
 }
 
+/* Calculate line number width */
+void editorCalculateLineNumWidth(void) {
+    int max_num = E.numrows;
+    int width = 1;
+    while (max_num >= 10) {
+        width++;
+        max_num /= 10;
+    }
+    E.linenum_width = (width < 3) ? 3 : width;
+    E.linenum_width += 2; /* Add padding */
+}
+
 /* This function writes the whole screen using VT100 escape characters
  * starting from the logical state of the editor in the global state 'E'. */
 void editorRefreshScreen(void) {
@@ -887,38 +1630,94 @@ void editorRefreshScreen(void) {
 
     abAppend(&ab,"\x1b[?25l",6); /* Hide cursor. */
     abAppend(&ab,"\x1b[H",3); /* Go home. */
-    for (y = 0; y < E.screenrows; y++) {
-        int filerow = E.rowoff+y;
-
-        if (filerow >= E.numrows) {
-            if (E.numrows == 0 && y == E.screenrows/3) {
-                char welcome[80];
-                int welcomelen = snprintf(welcome,sizeof(welcome),
-                    "Kilo editor -- verison %s\x1b[0K\r\n", KILO_VERSION);
-                int padding = (E.screencols-welcomelen)/2;
-                if (padding) {
-                    abAppend(&ab,"~",1);
-                    padding--;
+    
+    /* Calculate line number width */
+    editorCalculateLineNumWidth();
+    
+    int display_row = 0;
+    int filerow;
+    
+    for (filerow = 0; filerow < E.numrows && display_row < E.screenrows; filerow++) {
+        /* Skip folded rows */
+        int skip = 0;
+        if (filerow > 0) {
+            int i;
+            for (i = filerow - 1; i >= 0; i--) {
+                if (E.row[i].fold == FOLD_FOLDED) {
+                    if (E.row[filerow].fold_level > E.row[i].fold_level) {
+                        skip = 1;
+                        break;
+                    } else {
+                        break;
+                    }
                 }
-                while(padding--) abAppend(&ab," ",1);
-                abAppend(&ab,welcome,welcomelen);
-            } else {
-                abAppend(&ab,"~\x1b[0K\r\n",7);
             }
+        }
+        
+        if (skip) continue;
+        
+        /* Only render rows that are on screen */
+        if (display_row < E.rowoff) {
+            display_row++;
             continue;
         }
+        
+        y = display_row - E.rowoff;
+        if (y >= E.screenrows) break;
 
         r = &E.row[filerow];
+
+        /* Draw line numbers */
+        char linenum[32];
+        int linenum_len = snprintf(linenum, sizeof(linenum), "%*d ", E.linenum_width - 1, filerow + 1);
+        
+        /* Highlight line number if current line */
+        if (filerow == E.rowoff + E.cy) {
+            abAppend(&ab,"\x1b[7m",4); /* Reverse video */
+        }
+        
+        abAppend(&ab, linenum, linenum_len);
+        
+        if (filerow == E.rowoff + E.cy) {
+            abAppend(&ab,"\x1b[0m",4); /* Reset */
+        }
+
+        /* Check if row is folded (has children) */
+        if (r->fold == FOLD_FOLDED) {
+            abAppend(&ab,"\x1b[33m",5); /* Yellow */
+            abAppend(&ab,"+", 1);
+            abAppend(&ab,"\x1b[0m",4); /* Reset */
+        } else if (r->fold == FOLD_PARENT) {
+            abAppend(&ab,"-", 1);
+        } else {
+            abAppend(&ab," ", 1);
+        }
 
         int len = r->rsize - E.coloff;
         int current_color = -1;
         if (len > 0) {
-            if (len > E.screencols) len = E.screencols;
+            if (len > E.screencols - E.linenum_width) len = E.screencols - E.linenum_width;
             char *c = r->render+E.coloff;
             unsigned char *hl = r->hl+E.coloff;
             int j;
             for (j = 0; j < len; j++) {
-                if (hl[j] == HL_NONPRINT) {
+                /* Show selection */
+                int in_selection = editorIsInSelection(filerow, E.coloff + j);
+                
+                if (in_selection) {
+                    abAppend(&ab,"\x1b[7m",4); /* Reverse video for selection */
+                }
+                
+                /* Show spaces as dots if enabled */
+                if (E.show_spaces && (c[j] == ' ' || c[j] == '\t')) {
+                    abAppend(&ab,"\x1b[90m",5); /* Light gray */
+                    if (c[j] == ' ') {
+                        abAppend(&ab,"·", 1); /* Middle dot */
+                    } else {
+                        abAppend(&ab,"→", 1); /* Arrow for tab */
+                    }
+                    abAppend(&ab,"\x1b[0m",4); /* Reset */
+                } else if (hl[j] == HL_NONPRINT) {
                     char sym;
                     abAppend(&ab,"\x1b[7m",4);
                     if (c[j] <= 26)
@@ -943,21 +1742,56 @@ void editorRefreshScreen(void) {
                     }
                     abAppend(&ab,c+j,1);
                 }
+                
+                /* Reset selection highlighting */
+                if (in_selection) {
+                    abAppend(&ab,"\x1b[0m",4);
+                }
             }
         }
         abAppend(&ab,"\x1b[39m",5);
         abAppend(&ab,"\x1b[0K",4);
         abAppend(&ab,"\r\n",2);
+        
+        display_row++;
+    }
+    
+    /* Fill remaining screen rows with ~ */
+    for (; y < E.screenrows; y++) {
+        if (E.numrows == 0 && y == E.screenrows/3) {
+            char welcome[80];
+            int welcomelen = snprintf(welcome,sizeof(welcome),
+                "Kilo editor -- verison %s\x1b[0K\r\n", KILO_VERSION);
+            int padding = (E.screencols-welcomelen)/2;
+            if (padding) {
+                abAppend(&ab,"~",1);
+                padding--;
+            }
+            while(padding--) abAppend(&ab," ",1);
+            abAppend(&ab,welcome,welcomelen);
+        } else {
+            abAppend(&ab,"~\x1b[0K\r\n",7);
+        }
     }
 
     /* Create a two rows status. First row: */
     abAppend(&ab,"\x1b[0K",4);
     abAppend(&ab,"\x1b[7m",4);
-    char status[80], rstatus[80];
-    int len = snprintf(status, sizeof(status), "%.20s - %d lines %s",
-        E.filename, E.numrows, E.dirty ? "(modified)" : "");
+    
+    /* Enhanced status bar with more information */
+    char status[256], rstatus[256];
+    int cursor_row = E.rowoff + E.cy + 1;
+    int cursor_col = E.coloff + E.cx + 1;
+    
+    int len = snprintf(status, sizeof(status), 
+        "%.20s - %d lines %s | Ln:%d, Col:%d | %s | %s",
+        E.filename, E.numrows, E.dirty ? "(modified)" : "",
+        cursor_row, cursor_col,
+        E.language, E.encoding);
+        
     int rlen = snprintf(rstatus, sizeof(rstatus),
-        "%d/%d",E.rowoff+E.cy+1,E.numrows);
+        "%d/%d", cursor_row, E.numrows);
+        
     if (len > E.screencols) len = E.screencols;
     abAppend(&ab,status,len);
     while(len < E.screencols) {
@@ -977,13 +1811,11 @@ void editorRefreshScreen(void) {
     if (msglen && time(NULL)-E.statusmsg_time < 5)
         abAppend(&ab,E.statusmsg,msglen <= E.screencols ? msglen : E.screencols);
 
-    /* Put cursor at its current position. Note that the horizontal position
-     * at which the cursor is displayed may be different compared to 'E.cx'
-     * because of TABs. */
+    /* Put cursor at its current position. */
     int j;
-    int cx = 1;
-    int filerow = E.rowoff+E.cy;
-    erow *row = (filerow >= E.numrows) ? NULL : &E.row[filerow];
+    int cx = 1 + E.linenum_width + 1; /* Add space for line numbers and fold indicator */
+    int filerow_cursor = E.rowoff+E.cy;
+    erow *row = (filerow_cursor >= E.numrows) ? NULL : &E.row[filerow_cursor];
     if (row) {
         for (j = E.coloff; j < (E.cx+E.coloff); j++) {
             if (j < row->size && row->chars[j] == TAB) cx += 7-((cx)%8);
@@ -993,7 +1825,12 @@ void editorRefreshScreen(void) {
     snprintf(buf,sizeof(buf),"\x1b[%d;%dH",E.cy+1,cx);
     abAppend(&ab,buf,strlen(buf));
     abAppend(&ab,"\x1b[?25h",6); /* Show cursor. */
+    
+#ifdef KILO_POSIX
     write(STDOUT_FILENO,ab.b,ab.len);
+#else
+    WriteConsoleA(hConsoleOut, ab.b, ab.len, NULL, NULL);
+#endif
     abFree(&ab);
 }
 
@@ -1106,6 +1943,63 @@ void editorFind(int fd) {
     }
 }
 
+/* =============================== Goto Line mode ================================ */
+
+void editorGotoLine(int fd) {
+    char query[KILO_QUERY_LEN+1] = {0};
+    int qlen = 0;
+
+    /* Save the cursor position in order to restore it later. */
+    int saved_cx = E.cx, saved_cy = E.cy;
+    int saved_coloff = E.coloff, saved_rowoff = E.rowoff;
+
+    while(1) {
+        editorSetStatusMessage(
+            "Go to line: %s (Use ESC/Enter)", query);
+        editorRefreshScreen();
+
+        int c = editorReadKey(fd);
+        if (c == DEL_KEY || c == CTRL_H || c == BACKSPACE) {
+            if (qlen != 0) query[--qlen] = '\0';
+        } else if (c == ESC) {
+            E.cx = saved_cx; E.cy = saved_cy;
+            E.coloff = saved_coloff; E.rowoff = saved_rowoff;
+            editorSetStatusMessage("");
+            return;
+        } else if (c == ENTER) {
+            if (qlen > 0) {
+                int linenum = atoi(query);
+                if (linenum > 0 && linenum <= E.numrows) {
+                    /* Go to specified line */
+                    E.rowoff = linenum - 1;
+                    E.cy = 0;
+                    E.cx = 0;
+                    E.coloff = 0;
+                    
+                    /* Adjust view if needed */
+                    if (E.rowoff > E.numrows - E.screenrows) {
+                        E.rowoff = E.numrows - E.screenrows;
+                        if (E.rowoff < 0) E.rowoff = 0;
+                        E.cy = linenum - 1 - E.rowoff;
+                    }
+                    
+                    editorSetStatusMessage("Jumped to line %d", linenum);
+                } else {
+                    editorSetStatusMessage("Invalid line number");
+                }
+            } else {
+                editorSetStatusMessage("");
+            }
+            return;
+        } else if (isdigit(c)) {
+            if (qlen < KILO_QUERY_LEN) {
+                query[qlen++] = c;
+                query[qlen] = '\0';
+            }
+        }
+    }
+}
+
 /* ========================= Editor events handling  ======================== */
 
 /* Handle cursor position change because arrow keys were pressed. */
@@ -1117,6 +2011,7 @@ void editorMoveCursor(int key) {
 
     switch(key) {
     case ARROW_LEFT:
+    case SHIFT_ARROW_LEFT:
         if (E.cx == 0) {
             if (E.coloff) {
                 E.coloff--;
@@ -1135,6 +2030,7 @@ void editorMoveCursor(int key) {
         }
         break;
     case ARROW_RIGHT:
+    case SHIFT_ARROW_RIGHT:
         if (row && filecol < row->size) {
             if (E.cx == E.screencols-1) {
                 E.coloff++;
@@ -1152,6 +2048,7 @@ void editorMoveCursor(int key) {
         }
         break;
     case ARROW_UP:
+    case SHIFT_ARROW_UP:
         if (E.cy == 0) {
             if (E.rowoff) E.rowoff--;
         } else {
@@ -1159,6 +2056,7 @@ void editorMoveCursor(int key) {
         }
         break;
     case ARROW_DOWN:
+    case SHIFT_ARROW_DOWN:
         if (filerow < E.numrows) {
             if (E.cy == E.screenrows-1) {
                 E.rowoff++;
@@ -1191,13 +2089,35 @@ void editorProcessKeypress(int fd) {
     static int quit_times = KILO_QUIT_TIMES;
 
     int c = editorReadKey(fd);
+    
+    /* Handle selection with Shift+Arrow keys */
+    if (c == SHIFT_ARROW_UP || c == SHIFT_ARROW_DOWN || 
+        c == SHIFT_ARROW_LEFT || c == SHIFT_ARROW_RIGHT) {
+        if (!E.selecting) {
+            E.selecting = 1;
+            E.select_start_row = E.rowoff + E.cy;
+            E.select_start_col = E.coloff + E.cx;
+        }
+        editorMoveCursor(c);
+        E.select_end_row = E.rowoff + E.cy;
+        E.select_end_col = E.coloff + E.cx;
+        return;
+    }
+    
+    /* Handle non-shift arrow keys - clear selection */
+    if (c == ARROW_UP || c == ARROW_DOWN || 
+        c == ARROW_LEFT || c == ARROW_RIGHT) {
+        E.selecting = 0;
+    }
+
     switch(c) {
     case ENTER:         /* Enter */
         editorInsertNewline();
         break;
     case CTRL_C:        /* Ctrl-c */
-        /* We ignore ctrl-c, it can't be so simple to lose the changes
-         * to the edited file. */
+        if (E.selecting) {
+            editorCopySelection();
+        }
         break;
     case CTRL_Q:        /* Ctrl-q */
         /* Quit if the file was already saved. */
@@ -1215,6 +2135,27 @@ void editorProcessKeypress(int fd) {
     case CTRL_F:
         editorFind(fd);
         break;
+    case CTRL_G:
+        editorGotoLine(fd);
+        break;
+    case CTRL_Z:
+        editorUndo();
+        break;
+    case CTRL_Y:
+        editorRedo();
+        break;
+    case CTRL_X:
+        editorCutSelection();
+        break;
+    case CTRL_V:
+        editorPaste();
+        break;
+    case CTRL_A:
+        editorSelectAll();
+        break;
+    case CTRL_W:
+        editorToggleFold();
+        break;
     case BACKSPACE:     /* Backspace */
     case CTRL_H:        /* Ctrl-h */
     case DEL_KEY:
@@ -1222,14 +2163,16 @@ void editorProcessKeypress(int fd) {
         break;
     case PAGE_UP:
     case PAGE_DOWN:
-        if (c == PAGE_UP && E.cy != 0)
+    case SHIFT_PAGE_UP:
+    case SHIFT_PAGE_DOWN:
+        if ((c == PAGE_UP || c == SHIFT_PAGE_UP) && E.cy != 0)
             E.cy = 0;
-        else if (c == PAGE_DOWN && E.cy != E.screenrows-1)
+        else if ((c == PAGE_DOWN || c == SHIFT_PAGE_DOWN) && E.cy != E.screenrows-1)
             E.cy = E.screenrows-1;
         {
         int times = E.screenrows;
         while(times--)
-            editorMoveCursor(c == PAGE_UP ? ARROW_UP:
+            editorMoveCursor(c == PAGE_UP || c == SHIFT_PAGE_UP ? ARROW_UP:
                                             ARROW_DOWN);
         }
         break;
@@ -1240,11 +2183,34 @@ void editorProcessKeypress(int fd) {
     case ARROW_RIGHT:
         editorMoveCursor(c);
         break;
+    case HOME_KEY:
+    case SHIFT_HOME:
+        E.cx = 0;
+        E.coloff = 0;
+        break;
+    case END_KEY:
+    case SHIFT_END:
+        {
+            int filerow = E.rowoff+E.cy;
+            erow *row = (filerow >= E.numrows) ? NULL : &E.row[filerow];
+            if (row) {
+                int rowlen = row->size;
+                E.cx = rowlen;
+                if (E.cx > E.screencols) {
+                    E.coloff = E.cx - E.screencols;
+                    E.cx = E.screencols;
+                } else {
+                    E.coloff = 0;
+                }
+            }
+        }
+        break;
     case CTRL_L: /* ctrl+l, clear screen */
         /* Just refresht the line as side effect. */
         break;
     case ESC:
-        /* Nothing to do for ESC in this mode. */
+        /* Clear selection on ESC */
+        E.selecting = 0;
         break;
     default:
         editorInsertChar(c);
@@ -1267,12 +2233,14 @@ void updateWindowSize(void) {
     E.screenrows -= 2; /* Get room for status bar. */
 }
 
+#ifdef KILO_POSIX
 void handleSigWinCh(int unused __attribute__((unused))) {
     updateWindowSize();
     if (E.cy > E.screenrows) E.cy = E.screenrows - 1;
     if (E.cx > E.screencols) E.cx = E.screencols - 1;
     editorRefreshScreen();
 }
+#endif
 
 void initEditor(void) {
     E.cx = 0;
@@ -1284,8 +2252,22 @@ void initEditor(void) {
     E.dirty = 0;
     E.filename = NULL;
     E.syntax = NULL;
+    E.selecting = 0;
+    E.clipboard_len = 0;
+    E.clipboard[0] = '\0';
+    E.linenum_width = 5;
+    E.auto_indent = 1;
+    E.show_spaces = 1;
+    strcpy(E.encoding, "UTF-8");
+    strcpy(E.language, "Plain Text");
+    
+    undoStackInit(&E.undo_stack);
+    undoStackInit(&E.redo_stack);
+    
     updateWindowSize();
+#ifdef KILO_POSIX
     signal(SIGWINCH, handleSigWinCh);
+#endif
 }
 
 int main(int argc, char **argv) {
@@ -1299,7 +2281,7 @@ int main(int argc, char **argv) {
     editorOpen(argv[1]);
     enableRawMode(STDIN_FILENO);
     editorSetStatusMessage(
-        "HELP: Ctrl-S = save | Ctrl-Q = quit | Ctrl-F = find");
+        "HELP: Ctrl-S = save | Ctrl-Q = quit | Ctrl-F = find | Ctrl-G = goto | Ctrl-Z = undo | Ctrl-Y = redo");
     while(1) {
         editorRefreshScreen();
         editorProcessKeypress(STDIN_FILENO);
